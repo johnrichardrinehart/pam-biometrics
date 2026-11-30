@@ -90,6 +90,22 @@ in
       '';
     };
 
+    preview = {
+      enable = lib.mkEnableOption "the Wayland layer-shell camera preview user service";
+
+      width = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 640;
+        description = "Preview window width in logical pixels.";
+      };
+
+      height = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 360;
+        description = "Preview window height in logical pixels.";
+      };
+    };
+
     policy = lib.mkOption {
       inherit (json) type;
       default = { };
@@ -220,6 +236,26 @@ in
         RestrictAddressFamilies = [ "AF_UNIX" ];
         ProtectHome = true;
         Restart = "on-failure";
+      };
+    };
+
+    systemd.user.services.pam-biometrics-preview = lib.mkIf cfg.preview.enable {
+      description = "Live Wayland camera preview for pam-biometrics";
+      wantedBy = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
+      after = [ "graphical-session.target" ];
+      serviceConfig = {
+        ExecStart = lib.escapeShellArgs [
+          (lib.getExe' cfg.package "pam-biometrics-preview")
+          "--socket"
+          socket
+          "--width"
+          (toString cfg.preview.width)
+          "--height"
+          (toString cfg.preview.height)
+        ];
+        Restart = "on-failure";
+        RestartSec = 2;
       };
     };
   };

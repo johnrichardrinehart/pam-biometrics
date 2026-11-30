@@ -6,11 +6,13 @@
 mod camera;
 mod model;
 mod polkit;
+mod preview;
 mod scanner;
 mod service;
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -20,11 +22,14 @@ use std::thread;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use nix::errno::Errno;
+use nix::sys::socket::{MsgFlags, getsockopt, recv, sockopt::PeerCredentials};
 use nix::sys::stat::{Mode, umask};
 use pam_biometrics_face::{Engine, Frame};
 use pam_biometrics_policy::DEFAULT_POLICY_PATH;
-use pam_biometrics_protocol::{DEFAULT_SOCKET, MAX_REQUEST_BYTES, Reply, Request};
+use pam_biometrics_protocol::{
+    DEFAULT_SOCKET, MAX_REQUEST_BYTES, Op, Reply, Request, write_preview_event,
+};
 
 use crate::camera::Camera;
 use crate::polkit::{Caller, SystemAuthority};
@@ -166,25 +171,83 @@ fn peer(stream: &UnixStream) -> Option<Caller> {
     })
 }
 
+/// Write timeout for a single streamed preview frame.
+const PREVIEW_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll interval while idle so disconnected preview clients release their thread.
+const PREVIEW_IDLE_POLL: Duration = Duration::from_secs(1);
+
+fn peer_closed(stream: &UnixStream) -> bool {
+    let mut byte = [0u8; 1];
+    match recv(
+        stream.as_raw_fd(),
+        &mut byte,
+        MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
+    ) {
+        Ok(0) => true,
+        Ok(_) | Err(Errno::EAGAIN | Errno::EINTR) => false,
+        Err(_) => true,
+    }
+}
+
+fn write_reply(mut stream: &UnixStream, reply: &Reply) -> bool {
+    let Ok(mut text) = serde_json::to_vec(reply) else {
+        return false;
+    };
+    text.push(b'\n');
+    stream.write_all(&text).is_ok()
+}
+
+fn serve_preview<S: Scanner>(
+    service: &Arc<Service<S>>,
+    caller: Caller,
+    request: &Request,
+    stream: &UnixStream,
+) {
+    let (user, reply) = match service.authorize_preview(caller, request) {
+        Ok(ok) => ok,
+        Err(error) => {
+            let _ = write_reply(stream, &error);
+            return;
+        }
+    };
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(PREVIEW_WRITE_TIMEOUT));
+    if !write_reply(stream, &reply) {
+        return;
+    }
+    let mut subscription = service.preview_hub().subscribe(&user);
+    let mut writer = stream;
+    loop {
+        if let Some(event) = subscription.next_timeout(PREVIEW_IDLE_POLL) {
+            if write_preview_event(&mut writer, &event).is_err() {
+                break;
+            }
+        } else if peer_closed(stream) {
+            break;
+        }
+    }
+}
+
 fn serve_connection<S: Scanner>(service: &Arc<Service<S>>, stream: &UnixStream) {
     let Some(caller) = peer(stream) else {
         return;
     };
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let mut line = String::new();
-    let reply = match BufReader::new(stream.take(MAX_REQUEST_BYTES)).read_line(&mut line) {
-        Ok(_) => match serde_json::from_str::<Request>(&line) {
-            Ok(request) => service.handle(caller, &request),
-            Err(_) => Reply::error("bad request"),
-        },
-        Err(_) => return,
-    };
-    let Ok(mut text) = serde_json::to_vec(&reply) else {
+    let Ok(_) = BufReader::new(stream.take(MAX_REQUEST_BYTES)).read_line(&mut line) else {
         return;
     };
-    text.push(b'\n');
-    let mut stream = stream;
-    let _ = stream.write_all(&text);
+    let Ok(request) = serde_json::from_str::<Request>(&line) else {
+        let _ = write_reply(stream, &Reply::error("bad request"));
+        return;
+    };
+    if request.op == Op::Preview {
+        serve_preview(service, caller, &request, stream);
+        return;
+    }
+    let reply = service.handle(caller, &request);
+    let _ = write_reply(stream, &reply);
 }
 
 fn run(args: DaemonArgs) -> Result<(), String> {

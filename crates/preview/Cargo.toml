@@ -1,0 +1,20 @@
+[package]
+name = "pam-biometrics-preview"
+description = "Draggable Wayland layer-shell camera preview for pam-biometrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap.workspace = true
+nix.workspace = true
+pam-biometrics-protocol.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+
+[lints]
+workspace = true

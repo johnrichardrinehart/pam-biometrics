@@ -86,7 +86,7 @@ fn needs_authorization(op: Op, user: &str) -> bool {
     match op {
         Op::Enroll | Op::Delete => true,
         Op::Verify | Op::List => current_user().map_or(true, |current| current != user),
-        Op::Scan | Op::Status | Op::Wait | Op::Take => false,
+        Op::Scan | Op::Status | Op::Wait | Op::Take | Op::Preview => false,
     }
 }
 

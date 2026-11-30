@@ -11,6 +11,7 @@ use pam_biometrics_protocol::{Op, Reply, Request, ScanResult};
 
 use crate::model;
 use crate::polkit::{ACTION_DELETE, ACTION_ENROLL, ACTION_MANAGE_OTHER, Authority, Caller};
+use crate::preview::PreviewHub;
 use crate::scanner::{Scan, Scanner};
 
 /// How the daemon authorizes a request.
@@ -28,7 +29,8 @@ pub enum Access {
 ///
 /// Changes to a model and access to the model of another user need polkit.
 /// polkit authorizes root without a prompt. Scans and their results stay
-/// with the user, root, and, for `scan` only, the greeter user.
+/// with the user, root, and, for `scan` only, the greeter user. Live
+/// previews stay strictly with the user and root.
 #[must_use]
 pub fn access(op: Op, caller_uid: u32, target_uid: u32, greeter_uid: Option<u32>) -> Access {
     let own = caller_uid == target_uid;
@@ -37,13 +39,13 @@ pub fn access(op: Op, caller_uid: u32, target_uid: u32, greeter_uid: Option<u32>
     match op {
         Op::Enroll if own => Access::Ask(ACTION_ENROLL),
         Op::Delete if own => Access::Ask(ACTION_DELETE),
-        Op::Verify | Op::List | Op::Scan | Op::Status | Op::Wait | Op::Take
+        Op::Verify | Op::List | Op::Scan | Op::Status | Op::Wait | Op::Take | Op::Preview
             if own || root || greeter =>
         {
             Access::Allow
         }
         Op::Enroll | Op::Delete | Op::Verify | Op::List => Access::Ask(ACTION_MANAGE_OTHER),
-        Op::Scan | Op::Status | Op::Wait | Op::Take => Access::Deny,
+        Op::Scan | Op::Status | Op::Wait | Op::Take | Op::Preview => Access::Deny,
     }
 }
 
@@ -95,6 +97,7 @@ pub struct Service<S> {
     scanner: Mutex<S>,
     results: Mutex<HashMap<String, Stored>>,
     changed: Condvar,
+    preview: Arc<PreviewHub>,
 }
 
 impl<S> std::fmt::Debug for Service<S> {
@@ -135,7 +138,36 @@ impl<S: Scanner> Service<S> {
             scanner: Mutex::new(scanner),
             results: Mutex::new(HashMap::new()),
             changed: Condvar::new(),
+            preview: Arc::new(PreviewHub::new()),
         })
+    }
+
+    /// Returns the live preview broadcast hub.
+    #[must_use]
+    pub fn preview_hub(&self) -> &Arc<PreviewHub> {
+        &self.preview
+    }
+
+    /// Authorizes a preview subscription for `request.user` and returns the
+    /// canonical user name plus the handshake reply.
+    pub fn authorize_preview(
+        &self,
+        caller: Caller,
+        request: &Request,
+    ) -> Result<(String, Reply), Reply> {
+        let Some((user, user_uid)) = self.users.lookup(&request.user) else {
+            return Err(Reply::error("unknown user"));
+        };
+        match access(Op::Preview, caller.uid, user_uid, self.config.greeter_uid) {
+            Access::Allow => Ok((
+                user,
+                Reply {
+                    device: Some(self.config.device.clone()),
+                    ..Reply::default()
+                },
+            )),
+            Access::Deny | Access::Ask(_) => Err(Reply::error("permission denied")),
+        }
     }
 
     /// Handles one request from `caller`. A polkit check can block this
@@ -144,6 +176,7 @@ impl<S: Scanner> Service<S> {
         let Some((user, user_uid)) = self.users.lookup(&request.user) else {
             return Reply::error("unknown user");
         };
+        let _handoff = matches!(request.op, Op::Enroll).then(|| self.preview.hold_handoff(&user));
         match access(request.op, caller.uid, user_uid, self.config.greeter_uid) {
             Access::Allow => {}
             Access::Deny => return Reply::error("permission denied"),
@@ -176,6 +209,7 @@ impl<S: Scanner> Service<S> {
             Op::Enroll => self.enroll(&user, request.add),
             Op::Delete => self.delete(&user),
             Op::List => self.list(&user),
+            Op::Preview => Err("preview requires streaming handler".to_owned()),
         };
         match reply {
             Ok(mut reply) => {
@@ -265,7 +299,12 @@ impl<S: Scanner> Service<S> {
 
     fn scan_now(&self, user: &str, model: &[model::Encoding]) -> Result<Scan, String> {
         let stop_at = self.stop_distance(user);
-        lock(&self.scanner).scan(model, stop_at)
+        let mut preview = self.preview.begin_capture(user);
+        let scan = lock(&self.scanner).scan(model, stop_at, &preview)?;
+        if scan.best.is_some_and(|best| best <= stop_at) {
+            preview.hold_for_handoff();
+        }
+        Ok(scan)
     }
 
     fn run_scan(&self, user: &str, model: &[model::Encoding]) {
@@ -355,9 +394,11 @@ impl<S: Scanner> Service<S> {
     }
 
     fn enroll(&self, user: &str, add: bool) -> Result<Reply, String> {
-        let samples = lock(&self.scanner).enroll().inspect_err(|error| {
+        let preview = self.preview.begin_capture(user);
+        let samples = lock(&self.scanner).enroll(&preview).inspect_err(|error| {
             eprintln!("enroll for {user} failed: {error}");
         })?;
+        drop(preview);
         let samples = if add {
             model::merge(self.load_model(user)?.unwrap_or_default(), samples)
         } else {
@@ -403,6 +444,7 @@ mod tests {
     use pam_biometrics_face::ENCODING_LENGTH;
 
     use super::*;
+    use crate::preview::PreviewSink;
 
     const ROOT: Caller = Caller { uid: 0, pid: 1 };
     const ALICE: Caller = Caller {
@@ -458,7 +500,12 @@ mod tests {
     }
 
     impl Scanner for FakeScanner {
-        fn scan(&mut self, _model: &[model::Encoding], stop_at: f64) -> Result<Scan, String> {
+        fn scan(
+            &mut self,
+            _model: &[model::Encoding],
+            stop_at: f64,
+            _preview: &PreviewSink,
+        ) -> Result<Scan, String> {
             if let Some(gate) = &self.gate {
                 gate.recv().map_err(|error| error.to_string())?;
             }
@@ -466,7 +513,7 @@ mod tests {
             Ok(self.scans.remove(0))
         }
 
-        fn enroll(&mut self) -> Result<Vec<model::Encoding>, String> {
+        fn enroll(&mut self, _preview: &PreviewSink) -> Result<Vec<model::Encoding>, String> {
             self.enrollments.remove(0)
         }
     }
@@ -572,7 +619,7 @@ mod tests {
         assert_eq!(table(Op::Verify), [Allow, other, Allow, other]);
         assert_eq!(table(Op::List), [Allow, other, Allow, other]);
         assert_eq!(table(Op::Scan), [Allow, Deny, Allow, Allow]);
-        for op in [Op::Status, Op::Wait, Op::Take] {
+        for op in [Op::Status, Op::Wait, Op::Take, Op::Preview] {
             assert_eq!(table(op), [Allow, Deny, Allow, Deny], "{op:?}");
         }
         // Root acts on its own face through the self actions.

@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use zbus::blocking::proxy::SignalIterator;
 use zbus::blocking::{Connection, Proxy, connection};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::proxy::MethodFlags;
+use zbus::zvariant::{DynamicDeserialize, DynamicType, OwnedObjectPath};
 
 /// Method timeout for interactive CLI calls against fprintd, matching
 /// `pam-biometricsd`'s polkit authorization timeout.
@@ -205,6 +206,21 @@ impl SystemDevice {
         }
         Ok(())
     }
+
+    /// Calls a device method with `ALLOW_INTERACTIVE_AUTHORIZATION` set, like
+    /// `fprintd`'s own CLI utilities, so polkit can prompt for enroll/delete.
+    fn call_interactive<B, R>(&self, method: &str, body: &B) -> Result<R, Error>
+    where
+        B: serde::ser::Serialize + DynamicType,
+        R: for<'d> DynamicDeserialize<'d>,
+    {
+        self.proxy
+            .call_with_flags(method, MethodFlags::AllowInteractiveAuth.into(), body)?
+            .ok_or_else(|| Error {
+                name: None,
+                message: format!("{method} returned no reply"),
+            })
+    }
 }
 
 impl Device for SystemDevice {
@@ -217,41 +233,41 @@ impl Device for SystemDevice {
     }
 
     fn claim(&self, user: &str) -> Result<(), Error> {
-        Ok(self.proxy.call("Claim", &(user,))?)
+        self.call_interactive("Claim", &(user,))
     }
 
     fn release(&self) -> Result<(), Error> {
-        Ok(self.proxy.call("Release", &())?)
+        self.call_interactive("Release", &())
     }
 
     fn list_enrolled_fingers(&self, user: &str) -> Result<Vec<String>, Error> {
-        Ok(self.proxy.call("ListEnrolledFingers", &(user,))?)
+        self.call_interactive("ListEnrolledFingers", &(user,))
     }
 
     fn delete_enrolled_fingers(&self) -> Result<(), Error> {
-        Ok(self.proxy.call("DeleteEnrolledFingers2", &())?)
+        self.call_interactive("DeleteEnrolledFingers2", &())
     }
 
     fn delete_enrolled_finger(&self, finger: &str) -> Result<(), Error> {
-        Ok(self.proxy.call("DeleteEnrolledFinger", &(finger,))?)
+        self.call_interactive("DeleteEnrolledFinger", &(finger,))
     }
 
     fn verify_start(&mut self, finger: &str) -> Result<(), Error> {
         self.subscribe()?;
-        Ok(self.proxy.call("VerifyStart", &(finger,))?)
+        self.call_interactive("VerifyStart", &(finger,))
     }
 
     fn verify_stop(&self) -> Result<(), Error> {
-        Ok(self.proxy.call("VerifyStop", &())?)
+        self.call_interactive("VerifyStop", &())
     }
 
     fn enroll_start(&mut self, finger: &str) -> Result<(), Error> {
         self.subscribe()?;
-        Ok(self.proxy.call("EnrollStart", &(finger,))?)
+        self.call_interactive("EnrollStart", &(finger,))
     }
 
     fn enroll_stop(&self) -> Result<(), Error> {
-        Ok(self.proxy.call("EnrollStop", &())?)
+        self.call_interactive("EnrollStop", &())
     }
 
     fn next_signal(&mut self) -> Option<Signal> {

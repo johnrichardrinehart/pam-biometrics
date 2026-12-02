@@ -234,6 +234,7 @@ fn serve_connection<S: Scanner>(service: &Arc<Service<S>>, stream: &UnixStream) 
         return;
     };
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
     let mut line = String::new();
     let Ok(_) = BufReader::new(stream.take(MAX_REQUEST_BYTES)).read_line(&mut line) else {
         return;

@@ -3,9 +3,15 @@
 //! The [`Fprintd`] and [`Device`] traits cover the calls that the finger
 //! commands use, so that tests can replace fprintd with a mock.
 
+use std::time::Duration;
+
 use zbus::blocking::proxy::SignalIterator;
-use zbus::blocking::{Connection, Proxy};
+use zbus::blocking::{Connection, Proxy, connection};
 use zbus::zvariant::OwnedObjectPath;
+
+/// Method timeout for interactive CLI calls against fprintd, matching
+/// `pam-biometricsd`'s polkit authorization timeout.
+const DBUS_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// The bus name of fprintd.
 pub const SERVICE: &str = "net.reactivated.Fprint";
@@ -143,7 +149,9 @@ pub struct SystemFprintd {
 impl SystemFprintd {
     /// Connects to the system bus.
     pub fn connect() -> Result<Self, Error> {
-        let connection = Connection::system()?;
+        let connection = connection::Builder::system()?
+            .method_timeout(DBUS_TIMEOUT)
+            .build()?;
         let manager = Proxy::new(&connection, SERVICE, MANAGER_PATH, MANAGER_INTERFACE)?;
         Ok(Self {
             connection,

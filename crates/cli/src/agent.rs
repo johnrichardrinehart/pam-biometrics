@@ -7,11 +7,19 @@
 
 use std::fs::File;
 use std::io::{IsTerminal as _, Read as _};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::unistd::pipe2;
+
+use crate::diag;
+
+/// Maximum time to wait for `pkttyagent` to register and close its notify fd.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The pkttyagent program. The Nix build sets the store path.
 const PKTTYAGENT: &str = match option_env!("PAM_BIOMETRICS_PKTTYAGENT") {
@@ -55,8 +63,38 @@ impl TtyAgent {
             .spawn()?;
         drop(write);
         // Wait for the registration. The read also ends if the agent exits.
-        let mut byte = [0];
-        let _ = File::from(read).read(&mut byte);
+        let read_file = File::from(read);
+        let deadline = Instant::now() + NOTIFY_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                diag::log_error(&format!(
+                    "DEADLOCK/TIMEOUT: {PKTTYAGENT} (pid {}) did not finish registering within {} s",
+                    child.id(),
+                    NOTIFY_TIMEOUT.as_secs()
+                ));
+                break;
+            }
+            let timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX);
+            let mut fds = [PollFd::new(read_file.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, timeout) {
+                Ok(0) => {
+                    diag::log_error(&format!(
+                        "DEADLOCK/TIMEOUT: {PKTTYAGENT} (pid {}) did not finish registering within {} s",
+                        child.id(),
+                        NOTIFY_TIMEOUT.as_secs()
+                    ));
+                    break;
+                }
+                Ok(_) => {
+                    let mut byte = [0];
+                    let _ = (&read_file).read(&mut byte);
+                    break;
+                }
+                Err(Errno::EINTR) => {}
+                Err(_) => break,
+            }
+        }
         Ok(Self { child })
     }
 }

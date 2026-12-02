@@ -4,6 +4,7 @@
 //! daemon does the face work.
 
 mod agent;
+mod diag;
 mod face;
 mod face_commands;
 mod finger_commands;

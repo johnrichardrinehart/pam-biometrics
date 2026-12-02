@@ -19,6 +19,7 @@
 //! | `reprompt TEXT`    | The password prompt after a face trigger. It differs from `prompt`. |
 //! | `trigger TEXT`     | The face trigger. Absent if the face factor is disabled.    |
 //! | `after-password prompt` | `finish` will send `ask`. The module then does not watch the terminal. Absent with `after_password: wait`. |
+//! | `timeout SECONDS`  | The configured wait timeout of `finish` in seconds.         |
 //! | `ready`            | The end of the settings. The factors run.                   |
 //!
 //! Then the module sends commands:
@@ -178,6 +179,7 @@ pub fn greeting(settings: &Settings) -> Vec<String> {
     if settings.after_password == AfterPassword::Prompt {
         lines.push("after-password prompt".to_owned());
     }
+    lines.push(format!("timeout {}", settings.timeout_seconds));
     lines.push("ready".to_owned());
     lines
 }
@@ -249,7 +251,7 @@ pub fn run(policy_path: &Path, socket: &Path) -> i32 {
     let policy = match Policy::load(policy_path) {
         Ok(policy) => policy,
         Err(error) => {
-            eprintln!("pam-biometrics: {error}");
+            crate::diag::log_error(&error.to_string());
             return off(&mut out);
         }
     };
@@ -395,6 +397,7 @@ mod tests {
                 "prompt Password (Enter to scan face): ",
                 "reprompt Password: ",
                 "trigger ",
+                "timeout 15",
                 "ready"
             ]
         );
@@ -407,6 +410,7 @@ mod tests {
                 "prompt Password: ",
                 "reprompt Password (face scan started): ",
                 "trigger f",
+                "timeout 15",
                 "ready"
             ]
         );
@@ -415,6 +419,7 @@ mod tests {
             [
                 "prompt Password: ",
                 "reprompt Password (face scan started): ",
+                "timeout 15",
                 "ready"
             ]
         );
@@ -427,6 +432,7 @@ mod tests {
                 "reprompt Password: ",
                 "trigger ",
                 "after-password prompt",
+                "timeout 15",
                 "ready"
             ]
         );

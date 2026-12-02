@@ -105,6 +105,13 @@ const MAX_TRIGGERS: u32 = 5;
 /// The time that the helper gets for its first lines.
 const GREETING_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Fallback wait timeout when the helper greeting omits `timeout SECONDS`.
+const DEFAULT_FINISH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Extra time beyond the helper's configured timeout before the PAM module
+/// assumes the helper is deadlocked and kills it.
+const FINISH_GRACE: Duration = Duration::from_secs(10);
+
 /// The time that the helper gets to release the devices after `stop`.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
@@ -333,6 +340,7 @@ enum Message<'a> {
     Reprompt(&'a [u8]),
     Trigger(&'a [u8]),
     AfterPasswordPrompt,
+    Timeout(u64),
     Ready,
     Info(&'a [u8]),
     Ask(&'a [u8]),
@@ -353,6 +361,10 @@ impl<'a> Message<'a> {
             b"reprompt" => Self::Reprompt(text),
             b"trigger" => Self::Trigger(text),
             b"after-password" if text == b"prompt" => Self::AfterPasswordPrompt,
+            b"timeout" => std::str::from_utf8(text)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .map_or(Self::Unknown, Self::Timeout),
             b"ready" => Self::Ready,
             b"info" => Self::Info(text),
             b"ask" => Self::Ask(text),
@@ -369,6 +381,10 @@ enum Finished {
     Exited(io::Result<ExitStatus>),
     /// The application gave no response to the prompt of `finish`.
     ConversationError,
+    /// The helper did not finish before its deadline and was killed.
+    TimedOut { pid: u32, budget: Duration },
+    /// The helper closed stdout but did not exit within the stop grace and was killed.
+    ExitTimedOut { pid: u32, grace: Duration },
 }
 
 /// Returns the device of a `PAM_TTY` value: `/dev/NAME` for a relative name
@@ -835,6 +851,8 @@ struct Greeting {
     trigger: Option<Vec<u8>>,
     /// `finish` prompts once instead of watching the terminal.
     prompt_after: bool,
+    /// Configured `finish` wait timeout in seconds, if sent by the helper.
+    timeout_seconds: Option<u64>,
 }
 
 /// A running helper.
@@ -879,6 +897,7 @@ impl Session {
                 reprompt: CString::default(),
                 trigger: None,
                 prompt_after: false,
+                timeout_seconds: None,
             },
             abandoned: false,
         };
@@ -887,7 +906,13 @@ impl Session {
         loop {
             let line = match session.read_line(Some(deadline)) {
                 Ok(Some(line)) => line,
-                Ok(None) => return Err("the helper did not answer in time".to_owned()),
+                Ok(None) => {
+                    return Err(format!(
+                        "DEADLOCK/TIMEOUT: helper pid {} did not send greeting within {} s",
+                        session.child.id(),
+                        GREETING_TIMEOUT.as_secs()
+                    ));
+                }
                 Err(error) => return Err(format!("the helper ended early: {error}")),
             };
             match Message::parse(&line) {
@@ -898,6 +923,7 @@ impl Session {
                 Message::Prompt(text) => prompt = CString::new(text).ok(),
                 Message::Reprompt(text) => reprompt = CString::new(text).ok(),
                 Message::Trigger(text) => session.greeting.trigger = Some(text.to_vec()),
+                Message::Timeout(seconds) => session.greeting.timeout_seconds = Some(seconds),
                 Message::Ready => break,
                 Message::AfterPasswordPrompt => session.greeting.prompt_after = true,
                 Message::Info(_) | Message::Ask(_) | Message::ScanReply | Message::Unknown => {}
@@ -994,15 +1020,20 @@ impl Session {
 
     /// Asks the helper for a face scan and shows its lines until its reply.
     /// The helper shows `Scanning face…` only for a new scan, so a trigger
-    /// during a running scan shows nothing new.
-    fn request_scan(&mut self, conversation: &mut dyn Conversation) {
+    /// during a running scan shows nothing new. Returns `false` if the reply
+    /// timed out.
+    fn request_scan(&mut self, conversation: &mut dyn Conversation) -> bool {
         self.send(b"scan\n");
         let deadline = Instant::now() + SCAN_REPLY_TIMEOUT;
-        while let Ok(Some(line)) = self.read_line(Some(deadline)) {
-            match Message::parse(&line) {
-                Message::Info(text) => conversation.info(text),
-                Message::ScanReply => return,
-                _ => {}
+        loop {
+            match self.read_line(Some(deadline)) {
+                Ok(Some(line)) => match Message::parse(&line) {
+                    Message::Info(text) => conversation.info(text),
+                    Message::ScanReply => return true,
+                    _ => {}
+                },
+                Ok(None) => return false,
+                Err(_) => return true,
             }
         }
     }
@@ -1010,7 +1041,7 @@ impl Session {
     /// Asks for the password before the password module. Returns
     /// `PAM_IGNORE`, or `PAM_CONV_ERR` if the application gives no
     /// response.
-    fn start(&mut self, conversation: &mut dyn Conversation) -> c_int {
+    fn start(&mut self, conversation: &mut dyn Conversation, on_error: impl Fn(&str)) -> c_int {
         let mut triggers = 0;
         loop {
             self.relay(conversation);
@@ -1029,7 +1060,13 @@ impl Session {
             {
                 drop(response);
                 triggers += 1;
-                self.request_scan(conversation);
+                if !self.request_scan(conversation) {
+                    on_error(&format!(
+                        "DEADLOCK/TIMEOUT: helper pid {} did not reply to scan request within {} s",
+                        self.child.id(),
+                        SCAN_REPLY_TIMEOUT.as_secs()
+                    ));
+                }
                 continue;
             }
             conversation.set_password(&response);
@@ -1040,8 +1077,23 @@ impl Session {
     /// Lets the helper wait for a decision after the password module, and
     /// shows its lines meanwhile. Answers an `ask` of the helper with one
     /// prompt. A trigger line on `tty` starts a face scan.
-    fn finish(&mut self, conversation: &mut dyn Conversation, mut tty: Option<Tty>) -> Finished {
+    fn finish(&mut self, conversation: &mut dyn Conversation, tty: Option<Tty>) -> Finished {
+        self.finish_with_grace(conversation, tty, FINISH_GRACE)
+    }
+
+    fn finish_with_grace(
+        &mut self,
+        conversation: &mut dyn Conversation,
+        mut tty: Option<Tty>,
+        grace: Duration,
+    ) -> Finished {
         self.send(b"finish\n");
+        let base = self
+            .greeting
+            .timeout_seconds
+            .map_or(DEFAULT_FINISH_TIMEOUT, Duration::from_secs);
+        let budget = base.saturating_add(grace);
+        let mut deadline = Instant::now() + budget;
         loop {
             while let Some(line) = self.buffered_line() {
                 match Message::parse(&line) {
@@ -1056,6 +1108,8 @@ impl Session {
                         let trigger =
                             is_trigger(self.greeting.trigger.as_deref(), response.bytes());
                         drop(response);
+                        // Do not count time spent waiting for user input at `ask`.
+                        deadline = Instant::now() + budget;
                         // The helper starts the scan and shows its lines.
                         if trigger {
                             self.send(b"answer trigger\n");
@@ -1066,12 +1120,28 @@ impl Session {
                     _ => {}
                 }
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                drop(tty);
+                let pid = self.child.id();
+                self.stop();
+                return Finished::TimedOut { pid, budget };
+            }
+            let timeout = c_int::try_from(remaining.as_millis())
+                .unwrap_or(c_int::MAX)
+                .max(1);
             let mut descriptors = [
                 pollfd(self.stream.as_raw_fd()),
                 // poll ignores a negative descriptor.
                 pollfd(tty.as_ref().map_or(-1, |tty| tty.fd.as_raw_fd())),
             ];
-            match poll(&mut descriptors, -1) {
+            match poll(&mut descriptors, timeout) {
+                Ok(0) => {
+                    drop(tty);
+                    let pid = self.child.id();
+                    self.stop();
+                    return Finished::TimedOut { pid, budget };
+                }
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -1108,7 +1178,16 @@ impl Session {
             }
         }
         drop(tty);
-        Finished::Exited(self.child.wait())
+        if self.wait_for(STOP_GRACE) {
+            Finished::Exited(self.child.wait())
+        } else {
+            let pid = self.child.id();
+            self.stop();
+            Finished::ExitTimedOut {
+                pid,
+                grace: STOP_GRACE,
+            }
+        }
     }
 
     /// Waits up to `timeout` for the helper to end. Returns true if it
@@ -1266,7 +1345,7 @@ unsafe fn authenticate(pamh: *mut PamHandle, argc: c_int, argv: *const *const c_
             let Some(session) = (unsafe { open(pamh, arguments) }) else {
                 return PAM_IGNORE;
             };
-            let result = session.start(&mut conversation);
+            let result = session.start(&mut conversation, |message| log(pamh, LOG_ERR, message));
             if result != PAM_IGNORE {
                 // The application aborted. `finish` does not run.
                 // SAFETY: `pamh` is valid. `session` is no longer used.
@@ -1303,6 +1382,30 @@ unsafe fn authenticate(pamh: *mut PamHandle, argc: c_int, argv: *const *const c_
                     PAM_IGNORE
                 }
                 Finished::ConversationError => PAM_CONV_ERR,
+                Finished::TimedOut { pid, budget } => {
+                    log(
+                        pamh,
+                        LOG_ERR,
+                        &format!(
+                            "DEADLOCK/TIMEOUT: helper pid {pid} did not finish within {} s; \
+                             killed helper (possible deadlock)",
+                            budget.as_secs()
+                        ),
+                    );
+                    PAM_IGNORE
+                }
+                Finished::ExitTimedOut { pid, grace } => {
+                    log(
+                        pamh,
+                        LOG_ERR,
+                        &format!(
+                            "DEADLOCK/TIMEOUT: helper pid {pid} closed output but did not exit \
+                             within {} s; killed helper (possible deadlock)",
+                            grace.as_secs()
+                        ),
+                    );
+                    PAM_IGNORE
+                }
             };
             // SAFETY: `pamh` is valid. `session` is no longer used.
             unsafe { remove(pamh) };
@@ -1515,6 +1618,8 @@ mod tests {
             Message::parse(b"after-password prompt"),
             Message::AfterPasswordPrompt
         );
+        assert_eq!(Message::parse(b"timeout 20"), Message::Timeout(20));
+        assert_eq!(Message::parse(b"timeout nope"), Message::Unknown);
         assert_eq!(Message::parse(b"after-password wait"), Message::Unknown);
         assert_eq!(Message::parse(b"state pending idle"), Message::Unknown);
         assert_eq!(Message::parse(b""), Message::Unknown);
@@ -1559,7 +1664,7 @@ mod tests {
     fn password_only() {
         let mut session = start_helper(&format!("{GREETING}; {ECHO}"));
         let mut script = Script::new(&["secret"]);
-        assert_eq!(session.start(&mut script), PAM_IGNORE);
+        assert_eq!(session.start(&mut script, |_| {}), PAM_IGNORE);
         assert_eq!(script.prompts, ["Password (Enter to scan face): "]);
         assert_eq!(script.password.as_deref(), Some("secret"));
         assert!(script.infos.is_empty());
@@ -1569,7 +1674,7 @@ mod tests {
     fn trigger_then_password() {
         let mut session = start_helper(&format!("{GREETING}; {ECHO}"));
         let mut script = Script::new(&["", "", "secret"]);
-        assert_eq!(session.start(&mut script), PAM_IGNORE);
+        assert_eq!(session.start(&mut script, |_| {}), PAM_IGNORE);
         assert_eq!(
             script.prompts,
             [
@@ -1591,7 +1696,7 @@ mod tests {
     fn trigger_during_a_running_scan_shows_nothing_new() {
         let mut session = start_helper(&format!("{GREETING}; {ECHO_RUNNING}"));
         let mut script = Script::new(&["", "secret"]);
-        assert_eq!(session.start(&mut script), PAM_IGNORE);
+        assert_eq!(session.start(&mut script, |_| {}), PAM_IGNORE);
         assert_eq!(script.prompts.len(), 2);
         assert_eq!(script.infos, ["got scan"]);
         assert_eq!(script.password.as_deref(), Some("secret"));
@@ -1603,7 +1708,7 @@ mod tests {
             "printf 'prompt Password (type f to scan face): \\nreprompt Password: \\ntrigger f\\nready\\n'; {ECHO}"
         ));
         let mut script = Script::new(&["f", ""]);
-        assert_eq!(session.start(&mut script), PAM_IGNORE);
+        assert_eq!(session.start(&mut script, |_| {}), PAM_IGNORE);
         assert_eq!(script.prompts.len(), 2);
         // An empty response is the password here.
         assert_eq!(script.password.as_deref(), Some(""));
@@ -1613,7 +1718,7 @@ mod tests {
     fn triggers_are_limited() {
         let mut session = start_helper(&format!("{GREETING}; {ECHO}"));
         let mut script = Script::new(&["", "", "", "", "", ""]);
-        assert_eq!(session.start(&mut script), PAM_IGNORE);
+        assert_eq!(session.start(&mut script, |_| {}), PAM_IGNORE);
         assert_eq!(script.prompts.len(), 6);
         for pair in script.prompts.windows(2) {
             assert_ne!(pair[0], pair[1]);
@@ -1627,7 +1732,7 @@ mod tests {
             "printf 'prompt Password: \\nreprompt Password (face scan started): \\nready\\n'; {ECHO}"
         ));
         let mut script = Script::new(&[""]);
-        assert_eq!(session.start(&mut script), PAM_IGNORE);
+        assert_eq!(session.start(&mut script, |_| {}), PAM_IGNORE);
         assert_eq!(script.password.as_deref(), Some(""));
         assert!(script.infos.is_empty());
     }
@@ -1636,7 +1741,7 @@ mod tests {
     fn aborted_conversation() {
         let mut session = start_helper(&format!("{GREETING}; {ECHO}"));
         let mut script = Script::new(&[]);
-        assert_eq!(session.start(&mut script), PAM_CONV_ERR);
+        assert_eq!(session.start(&mut script, |_| {}), PAM_CONV_ERR);
         assert_eq!(script.password, None);
     }
 
@@ -2045,7 +2150,55 @@ echo 'info Face not recognized.'; echo 'info Not recognized.'; exit 10"
         match finished {
             Finished::Exited(status) => status.unwrap(),
             Finished::ConversationError => panic!("conversation error"),
+            Finished::TimedOut { pid, budget } => {
+                panic!("helper pid {pid} timed out after {budget:?}")
+            }
+            Finished::ExitTimedOut { pid, grace } => {
+                panic!("helper pid {pid} exit timed out after {grace:?}")
+            }
         }
+    }
+
+    #[test]
+    fn finish_kills_a_deadlocked_helper_at_the_deadline() {
+        let mut session = start_helper(
+            r"trap '' TERM; printf 'prompt P: \nreprompt R: \ntimeout 0\nready\n'; exec sleep 30",
+        );
+        assert_eq!(session.greeting.timeout_seconds, Some(0));
+        let pid = session.child.id();
+        let started = Instant::now();
+        let result =
+            session.finish_with_grace(&mut Script::new(&[]), None, Duration::from_millis(150));
+        assert!(
+            matches!(result, Finished::TimedOut { pid: timed_pid, .. } if timed_pid == pid),
+            "{result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(gone(pid));
+    }
+
+    #[test]
+    fn finish_kills_a_helper_that_closes_output_without_exiting() {
+        let mut session = start_helper(
+            r"trap '' TERM; printf 'prompt P: \nreprompt R: \ntimeout 0\nready\n'; read -r _; exec <&- >&-; exec sleep 30",
+        );
+        let pid = session.child.id();
+        let started = Instant::now();
+        let result = session.finish_with_grace(&mut Script::new(&[]), None, Duration::from_secs(5));
+        assert!(
+            matches!(result, Finished::ExitTimedOut { pid: timed_pid, .. } if timed_pid == pid),
+            "{result:?}"
+        );
+        assert!(
+            started.elapsed() < STOP_GRACE + STOP_GRACE + TERM_GRACE + Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(gone(pid));
     }
 
     /// A helper with `after_password: prompt` that asks once, echoes the

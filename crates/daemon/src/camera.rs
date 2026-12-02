@@ -95,8 +95,15 @@ impl Camera {
         // A stalled device blocks read(). The watchdog kills ffmpeg so that
         // read() returns.
         let (stop, stopped) = mpsc::channel::<()>();
+        let watchdog_device = self.device.clone();
+        let watchdog_limit = duration + WATCHDOG_GRACE;
         let watchdog = thread::spawn(move || {
-            if stopped.recv_timeout(duration + WATCHDOG_GRACE) == Err(RecvTimeoutError::Timeout) {
+            if stopped.recv_timeout(watchdog_limit) == Err(RecvTimeoutError::Timeout) {
+                eprintln!(
+                    "DEADLOCK/TIMEOUT: camera capture on {watchdog_device} stalled past {} s; \
+                     killing ffmpeg pid {pid}",
+                    watchdog_limit.as_secs()
+                );
                 let _ = kill(pid, Signal::SIGKILL);
             }
         });

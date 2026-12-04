@@ -62,6 +62,7 @@ fn resolved_settings_are_a_valid_layer() {
         ..Settings::default()
     };
     prompted.face.trigger = "f".to_owned();
+    prompted.face.key = "Super+Alt+F".to_owned();
     let document = json!({ "version": 1, "defaults": prompted });
     schemas.validate(&document, index).unwrap();
 }
@@ -91,6 +92,10 @@ fn schema_and_types_reject_the_same_documents() {
         json!({ "version": 1, "defaults": { "after_password_prompt": "a\nb: " } }),
         json!({ "version": 1, "defaults": { "face": { "trigger": "f\n" } } }),
         json!({ "version": 1, "defaults": { "face": { "trigger": 1 } } }),
+        json!({ "version": 1, "defaults": { "face": { "key": " " } } }),
+        json!({ "version": 1, "defaults": { "face": { "key": "Super+Alt+F\n" } } }),
+        json!({ "version": 1, "defaults": { "face": { "key": null } } }),
+        json!({ "version": 1, "defaults": { "face": { "key": 1 } } }),
         json!({ "version": 1, "defaults": { "fingerprint": { "max_tries": 0 } } }),
         json!({ "version": 1, "defaults": { "fingerprint": { "tries": 2 } } }),
         json!({ "version": 1, "defaults": { "face": { "match_distance": 0 } } }),

@@ -56,7 +56,9 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use pam_biometrics_policy::{AfterPassword, Combine, EXIT_NO_DECISION, Factor, Policy, Settings};
+use pam_biometrics_policy::{
+    AfterPassword, Combine, EXIT_NO_DECISION, FaceSettings, Factor, Policy, Settings,
+};
 
 use crate::face::{Daemon, FaceTask};
 use crate::fingerprint::FingerprintTask;
@@ -66,13 +68,20 @@ use crate::session::{Command, Event, FactorTask, Input, Session, Stop};
 /// same text.
 const REPROMPT: &str = "Password: ";
 
-/// The text that names the trigger in the default prompts.
-fn trigger_hint(trigger: &str, capital: bool) -> String {
-    match (trigger.is_empty(), capital) {
+/// The text that names the face scan action in the default prompts.
+fn trigger_hint(face: &FaceSettings, capital: bool) -> String {
+    if !face.key.is_empty() {
+        return if capital {
+            format!("Press {}", face.key)
+        } else {
+            format!("press {}", face.key)
+        };
+    }
+    match (face.trigger.is_empty(), capital) {
         (true, false) => "press Enter".to_owned(),
         (true, true) => "Press Enter".to_owned(),
-        (false, false) => format!("type {trigger}"),
-        (false, true) => format!("Type {trigger}"),
+        (false, false) => format!("type {}", face.trigger),
+        (false, true) => format!("Type {}", face.trigger),
     }
 }
 
@@ -84,6 +93,9 @@ pub fn password_prompt(settings: &Settings) -> String {
     }
     if !settings.enabled(Factor::Face) {
         return "Password: ".to_owned();
+    }
+    if !settings.face.key.is_empty() {
+        return format!("Password ({} to scan face): ", settings.face.key);
     }
     let trigger = &settings.face.trigger;
     if trigger.is_empty() {
@@ -111,7 +123,6 @@ pub fn wait_message(settings: &Settings) -> String {
     if let Some(message) = &settings.wait_message {
         return message.clone();
     }
-    let trigger = &settings.face.trigger;
     let seconds = settings.timeout_seconds;
     match (
         settings.enabled(Factor::Fingerprint),
@@ -120,16 +131,16 @@ pub fn wait_message(settings: &Settings) -> String {
     ) {
         (true, true, Combine::Any) => format!(
             "Touch the fingerprint reader or {} to scan your face ({seconds} s).",
-            trigger_hint(trigger, false)
+            trigger_hint(&settings.face, false)
         ),
         (true, true, Combine::All) => format!(
             "Touch the fingerprint reader and {} to scan your face ({seconds} s).",
-            trigger_hint(trigger, false)
+            trigger_hint(&settings.face, false)
         ),
         (true, false, _) => format!("Touch the fingerprint reader ({seconds} s)."),
         _ => format!(
             "{} to scan your face ({seconds} s).",
-            trigger_hint(trigger, true)
+            trigger_hint(&settings.face, true)
         ),
     }
 }
@@ -140,7 +151,6 @@ pub fn after_password_prompt(settings: &Settings) -> String {
     if let Some(prompt) = &settings.after_password_prompt {
         return prompt.clone();
     }
-    let trigger = &settings.face.trigger;
     match (
         settings.enabled(Factor::Fingerprint),
         settings.enabled(Factor::Face),
@@ -148,16 +158,16 @@ pub fn after_password_prompt(settings: &Settings) -> String {
     ) {
         (true, true, Combine::Any) => format!(
             "Touch the fingerprint reader or {} to scan your face (other text skips): ",
-            trigger_hint(trigger, false)
+            trigger_hint(&settings.face, false)
         ),
         (true, true, Combine::All) => format!(
             "Touch the fingerprint reader and {} to scan your face (other text skips): ",
-            trigger_hint(trigger, false)
+            trigger_hint(&settings.face, false)
         ),
         (true, false, _) => "Touch the fingerprint reader, then press Enter: ".to_owned(),
         _ => format!(
             "{} to scan your face (other text skips): ",
-            trigger_hint(trigger, true)
+            trigger_hint(&settings.face, true)
         ),
     }
 }
@@ -471,6 +481,71 @@ mod tests {
         );
         face.after_password_prompt = Some("Press Enter for the camera: ".to_owned());
         assert_eq!(after_password_prompt(&face), "Press Enter for the camera: ");
+    }
+
+    #[test]
+    fn face_key_templates_default_prompts() {
+        let mut both = settings(BOTH);
+        both.face.key = "Super+Alt+F".to_owned();
+        assert_eq!(
+            password_prompt(&both),
+            "Password (Super+Alt+F to scan face): "
+        );
+        assert_eq!(
+            wait_message(&both),
+            "Touch the fingerprint reader or press Super+Alt+F to scan your face (15 s)."
+        );
+        assert_eq!(
+            after_password_prompt(&both),
+            "Touch the fingerprint reader or press Super+Alt+F to scan your face (other text skips): "
+        );
+        assert_eq!(
+            greeting(&both),
+            [
+                "prompt Password (Super+Alt+F to scan face): ",
+                "reprompt Password: ",
+                "trigger ",
+                "timeout 15",
+                "ready"
+            ]
+        );
+
+        both.combine = Combine::All;
+        both.timeout_seconds = 10;
+        assert_eq!(
+            wait_message(&both),
+            "Touch the fingerprint reader and press Super+Alt+F to scan your face (10 s)."
+        );
+        assert_eq!(
+            after_password_prompt(&both),
+            "Touch the fingerprint reader and press Super+Alt+F to scan your face (other text skips): "
+        );
+
+        let mut face = settings(&[Factor::Face]);
+        face.face.key = "Alt+F".to_owned();
+        assert_eq!(password_prompt(&face), "Password (Alt+F to scan face): ");
+        assert_eq!(wait_message(&face), "Press Alt+F to scan your face (15 s).");
+        assert_eq!(
+            after_password_prompt(&face),
+            "Press Alt+F to scan your face (other text skips): "
+        );
+
+        // Without the face factor, face.key means nothing.
+        let mut finger = settings(&[Factor::Fingerprint]);
+        finger.face.key = "Super+Alt+F".to_owned();
+        assert_eq!(password_prompt(&finger), "Password: ");
+        assert_eq!(
+            wait_message(&finger),
+            "Touch the fingerprint reader (15 s)."
+        );
+
+        // Explicit prompt fields still override face.key.
+        both.password_prompt = Some("Custom: ".to_owned());
+        both.wait_message = Some("Custom wait.".to_owned());
+        both.after_password_prompt = Some("Custom ask: ".to_owned());
+        assert_eq!(password_prompt(&both), "Custom: ");
+        assert_eq!(wait_message(&both), "Custom wait.");
+        assert_eq!(after_password_prompt(&both), "Custom ask: ");
     }
 
     #[test]

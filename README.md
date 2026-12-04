@@ -649,29 +649,30 @@ Lists replace the list of the earlier layer. Objects merge field by field.
 
 ### Fields
 
-| Field                    | Type                          | Default                   | Meaning                                                                                                                                       |
-| ------------------------ | ----------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `factors`                | list of `fingerprint`, `face` | `["fingerprint", "face"]` | The enabled factors. An empty list gives `no_decision` at once and ignores `on_no_decision`.                                                  |
-| `combine`                | `any` or `all`                | `any`                     | How the steps combine the factor outcomes.                                                                                                    |
-| `on_no_decision`         | `allow` or `deny`             | `allow`                   | `allow` gives `PAM_IGNORE`. `deny` gives `PAM_AUTH_ERR`.                                                                                      |
-| `timeout_seconds`        | integer, 1 or more            | `15`                      | The wait of `finish` for a finger or a face after the password, from the start of `finish`.                                                   |
-| `password_prompt`        | one line of text              | depends on the factors    | The first password prompt of `start`.                                                                                                         |
-| `wait_message`           | one line of text              | depends on the factors    | The information message that `finish` shows when it waits.                                                                                    |
-| `after_password`         | `wait` or `prompt`            | `wait`                    | `wait`: `finish` asks nothing and watches a terminal in line mode for the trigger. `prompt`: `finish` asks once with `after_password_prompt`. |
-| `after_password_prompt`  | one line of text              | depends on the factors    | The prompt of `finish` with `"after_password": "prompt"`.                                                                                     |
-| `fingerprint.max_tries`  | integer, 1 or more            | `3`                       | Wrong fingers before a reject.                                                                                                                |
-| `face.match_distance`    | number above 0                | `0.45`                    | A best distance at or below this value is a match.                                                                                            |
-| `face.reject_distance`   | number above 0                | `0.6`                     | A best distance above this value can reject. It must not be below `match_distance`.                                                           |
-| `face.min_reject_frames` | integer, 1 or more            | `3`                       | A reject needs a face in this many frames.                                                                                                    |
-| `face.trigger`           | one line of text              | `""`                      | The response to the password prompt, or the line on the terminal during the wait, that starts a face scan. The empty text is Enter alone.     |
+| Field                    | Type                          | Default                   | Meaning                                                                                                                                                  |
+| ------------------------ | ----------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `factors`                | list of `fingerprint`, `face` | `["fingerprint", "face"]` | The enabled factors. An empty list gives `no_decision` at once and ignores `on_no_decision`.                                                             |
+| `combine`                | `any` or `all`                | `any`                     | How the steps combine the factor outcomes.                                                                                                               |
+| `on_no_decision`         | `allow` or `deny`             | `allow`                   | `allow` gives `PAM_IGNORE`. `deny` gives `PAM_AUTH_ERR`.                                                                                                 |
+| `timeout_seconds`        | integer, 1 or more            | `15`                      | The wait of `finish` for a finger or a face after the password, from the start of `finish`.                                                              |
+| `password_prompt`        | one line of text              | depends on the factors    | The first password prompt of `start`.                                                                                                                    |
+| `wait_message`           | one line of text              | depends on the factors    | The information message that `finish` shows when it waits.                                                                                               |
+| `after_password`         | `wait` or `prompt`            | `wait`                    | `wait`: `finish` asks nothing and watches a terminal in line mode for the trigger. `prompt`: `finish` asks once with `after_password_prompt`.            |
+| `after_password_prompt`  | one line of text              | depends on the factors    | The prompt of `finish` with `"after_password": "prompt"`.                                                                                                |
+| `fingerprint.max_tries`  | integer, 1 or more            | `3`                       | Wrong fingers before a reject.                                                                                                                           |
+| `face.match_distance`    | number above 0                | `0.45`                    | A best distance at or below this value is a match.                                                                                                       |
+| `face.reject_distance`   | number above 0                | `0.6`                     | A best distance above this value can reject. It must not be below `match_distance`.                                                                      |
+| `face.min_reject_frames` | integer, 1 or more            | `3`                       | A reject needs a face in this many frames.                                                                                                               |
+| `face.trigger`           | one line of text              | `""`                      | The response to the password prompt, or the line on the terminal during the wait, that starts a face scan. The empty text is Enter alone.                |
+| `face.key`               | one line of text              | `""`                      | The bound key sequence that starts a face scan, such as `Super+Alt+F`. When non-empty, default prompts name this key sequence instead of `face.trigger`. |
 
-The prompts, the message, and the trigger cannot contain line breaks or
-other control characters. Without the face factor, the trigger means
+The prompts, the message, the key sequence, and the trigger cannot contain line breaks or
+other control characters. Without the face factor, the key sequence and trigger mean
 nothing.
 
-The defaults depend on the factors, on `face.trigger`, and on
-`timeout_seconds`. `TRIGGER` stands for `press Enter` with the empty
-trigger, and for `type f` with the trigger `f`. `N` stands for
+The defaults depend on the factors, on `face.key`, on `face.trigger`, and on
+`timeout_seconds`. `TRIGGER` stands for `press KEY` when `face.key` is non-empty,
+`press Enter` with the empty trigger, and `type f` with the trigger `f`. `N` stands for
 `timeout_seconds`:
 
 | Factors          | `password_prompt`                 | `wait_message`                                                      | `after_password_prompt`                                                           |
@@ -681,11 +682,12 @@ trigger, and for `type f` with the trigger `f`. `N` stands for
 | fingerprint only | `Password: `                      | `Touch the fingerprint reader (N s).`                               | `Touch the fingerprint reader, then press Enter: `                                |
 | face only        | `Password (Enter to scan face): ` | `TRIGGER to scan your face (N s).`, with a capital letter           | `TRIGGER to scan your face (other text skips): `, with a capital letter           |
 
-With a non-empty trigger, the default password prompt is
-`Password (type f to scan face): `. After a trigger, `start` asks with
-`Password: `, or with `Password (face scan started): ` if the first prompt
-is `Password: `. A custom `wait_message` or `after_password_prompt` appears
-as it is.
+With a non-empty `face.key`, the default password prompt is
+`Password (KEY to scan face): `. Otherwise, with a non-empty `face.trigger`,
+the default password prompt is `Password (type f to scan face): `. After a
+trigger, `start` asks with `Password: `, or with
+`Password (face scan started): ` if the first prompt is `Password: `. A custom
+`wait_message` or `after_password_prompt` appears as it is.
 
 ### Semantics
 

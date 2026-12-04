@@ -126,6 +126,11 @@
             "trigger": {
               "description": "The response to the password prompt of start, or a line typed on a line-mode terminal during the wait of finish, that starts a face scan. The empty text stands for Enter alone.",
               "$ref": "#/$defs/line"
+            },
+            "key": {
+              "description": "The bound key sequence that starts a face scan, such as Super+Alt+F. When non-empty, the default password_prompt, wait_message, and after_password_prompt name this key sequence instead of face.trigger. The empty text uses face.trigger.",
+              "$ref": "#/$defs/line",
+              "pattern": "^(|.*\\S.*)$"
             }
           }
         }

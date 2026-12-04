@@ -268,6 +268,12 @@ fn check_layer(layer: &Layer) -> Result<(), String> {
         if let Some(trigger) = &face.trigger {
             check_line("face.trigger", trigger)?;
         }
+        if let Some(key) = &face.key {
+            if !key.is_empty() && key.trim().is_empty() {
+                return Err("face.key must contain text when set".to_owned());
+            }
+            check_line("face.key", key)?;
+        }
     }
     Ok(())
 }

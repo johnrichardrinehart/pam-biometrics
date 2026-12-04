@@ -88,6 +88,11 @@ pub struct FaceSettings {
     /// text stands for an empty response, that is Enter alone.
     #[serde(default)]
     pub trigger: String,
+    /// The bound key sequence that starts a face scan, such as
+    /// `Super+Alt+F`. When non-empty, the default prompts name this key
+    /// sequence instead of [`Self::trigger`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
 }
 
 /// Settings for one (service, user) pair after the resolution of all layers.
@@ -141,6 +146,7 @@ impl Default for Settings {
                 reject_distance: 0.6,
                 min_reject_frames: 3,
                 trigger: String::new(),
+                key: String::new(),
             },
         }
     }
@@ -190,6 +196,9 @@ impl Settings {
             }
             if let Some(trigger) = &face.trigger {
                 self.face.trigger.clone_from(trigger);
+            }
+            if let Some(key) = &face.key {
+                self.face.key.clone_from(key);
             }
         }
     }
@@ -332,4 +341,11 @@ pub struct FaceLayer {
         skip_serializing_if = "Option::is_none"
     )]
     pub trigger: Option<String>,
+    /// See [`FaceSettings::key`].
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key: Option<String>,
 }

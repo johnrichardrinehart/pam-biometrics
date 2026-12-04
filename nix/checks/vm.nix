@@ -101,6 +101,10 @@ testers.runNixOSTest {
               face.trigger = "f";
               timeout_seconds = 15;
             };
+            test-key = {
+              face.key = "Super+Alt+F";
+              timeout_seconds = 3;
+            };
             test-rescan.timeout_seconds = 40;
             # run0 through pkttyagent, in the default wait mode.
             polkit-1.timeout_seconds = 8;
@@ -132,6 +136,7 @@ testers.runNixOSTest {
             "test-none"
             "test-scan"
             "test-trigger"
+            "test-key"
             "test-rescan"
             "test-prompt"
             "polkit-1"
@@ -370,6 +375,13 @@ testers.runNixOSTest {
         status, output, _ = converse("test-trigger", trigger_prompt, "!")
         assert status == 1, output
         assert "Scanning face" not in output, output
+
+    with subtest("face.key templates the default password prompt and wait message"):
+        key_prompt = "?Password (Super+Alt+F to scan face): "
+        key_wait = "?Touch the fingerprint reader or press Super+Alt+F to scan your face (3 s)."
+        status, output, _ = converse("test-key", key_prompt, PASSWORD, key_wait)
+        assert status == 0, output
+        assert "Enter" not in output, output
 
     with subtest("after_password prompt: Enter at the prompt scans the face"):
         ask = "Touch the fingerprint reader or press Enter to scan your face (other text skips): "

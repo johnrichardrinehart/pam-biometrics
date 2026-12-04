@@ -29,6 +29,7 @@ fn built_in_defaults() {
     assert!((settings.face.reject_distance - 0.6).abs() < f64::EPSILON);
     assert_eq!(settings.face.min_reject_frames, 3);
     assert_eq!(settings.face.trigger, "");
+    assert_eq!(settings.face.key, "");
 }
 
 #[test]
@@ -119,11 +120,11 @@ fn prompts_and_trigger_resolve() {
     let policy = parse(
         r#"{
           "version": 1,
-          "defaults": { "password_prompt": "Password or Enter: " },
+          "defaults": { "password_prompt": "Password or Enter: ", "face": { "key": "Super+Alt+F" } },
           "services": {
-            "greetd": { "wait_message": "Press Super+Alt+F.", "face": { "trigger": "f" } }
+            "greetd": { "wait_message": "Press Super+Alt+F.", "face": { "trigger": "f", "key": "Alt+F" } }
           },
-          "users": { "alice": { "services": { "greetd": { "face": { "trigger": "" } } } } }
+          "users": { "alice": { "services": { "greetd": { "face": { "trigger": "", "key": "" } } } } }
         }"#,
     )
     .unwrap();
@@ -131,6 +132,7 @@ fn prompts_and_trigger_resolve() {
     assert_eq!(sudo.password_prompt.as_deref(), Some("Password or Enter: "));
     assert_eq!(sudo.wait_message, None);
     assert_eq!(sudo.face.trigger, "");
+    assert_eq!(sudo.face.key, "Super+Alt+F");
     let greetd = policy.resolve(Some("greetd"), Some("bob"));
     assert_eq!(
         greetd.password_prompt.as_deref(),
@@ -138,12 +140,12 @@ fn prompts_and_trigger_resolve() {
     );
     assert_eq!(greetd.wait_message.as_deref(), Some("Press Super+Alt+F."));
     assert_eq!(greetd.face.trigger, "f");
-    // The trigger merges like the other face fields.
+    assert_eq!(greetd.face.key, "Alt+F");
+    // The trigger and key merge like the other face fields.
     assert!((greetd.face.match_distance - 0.45).abs() < f64::EPSILON);
-    assert_eq!(
-        policy.resolve(Some("greetd"), Some("alice")).face.trigger,
-        ""
-    );
+    let alice = policy.resolve(Some("greetd"), Some("alice")).face;
+    assert_eq!(alice.trigger, "");
+    assert_eq!(alice.key, "");
 }
 
 #[test]
@@ -195,6 +197,7 @@ fn unknown_fields_are_errors() {
         r#"{"version": 1, "defaults": {"prompt": "Touch the reader."}}"#,
         r#"{"version": 1, "defaults": {"finish_prompt": "Press Enter: "}}"#,
         r#"{"version": 1, "defaults": {"face": {"trigger": null}}}"#,
+        r#"{"version": 1, "defaults": {"face": {"key": null}}}"#,
         r#"{"version": 1, "defaults": {"after_password": "ask"}}"#,
         r#"{"version": 1, "defaults": {"after_password": null}}"#,
     ] {
@@ -260,6 +263,14 @@ fn layer_values_are_checked() {
         (
             r#"{"version": 1, "defaults": {"face": {"trigger": "f\r"}}}"#,
             "test: defaults: face.trigger must not contain control characters",
+        ),
+        (
+            r#"{"version": 1, "defaults": {"face": {"key": "  "}}}"#,
+            "test: defaults: face.key must contain text when set",
+        ),
+        (
+            r#"{"version": 1, "defaults": {"face": {"key": "Super+Alt+F\n"}}}"#,
+            "test: defaults: face.key must not contain control characters",
         ),
         (
             r#"{"version": 1, "users": {"alice": {"defaults": {"fingerprint": {"max_tries": 0}}}}}"#,
@@ -599,6 +610,7 @@ fn face_classification_boundaries() {
         reject_distance: 0.6,
         min_reject_frames: 3,
         trigger: String::new(),
+        key: String::new(),
     };
     assert_eq!(face.classify(Some(0.0), 1), FaceClass::Match);
     assert_eq!(face.classify(Some(0.4), 1), FaceClass::Match);
@@ -623,6 +635,7 @@ fn equal_thresholds_have_no_uncertain_band() {
         reject_distance: 0.5,
         min_reject_frames: 1,
         trigger: String::new(),
+        key: String::new(),
     };
     assert_eq!(face.classify(Some(0.5), 1), FaceClass::Match);
     assert_eq!(face.classify(Some(0.500_001), 1), FaceClass::Reject);
